@@ -2017,6 +2017,14 @@ class AscendAttnBackend(AttentionBackend):
         if head_padding:
             q_nope = torch.nn.functional.pad(q_nope, (0, 0, 0, head_padding))
             q_pe = torch.nn.functional.pad(q_pe, (0, 0, 0, head_padding))
+        # BCG replay pads q to the bucket size, and pad rows carry stale
+        # indexer indices that can exceed the block-table span and fault the
+        # kernel (MTE invalid GM). Clamp into the span: real rows never
+        # exceed their seq_len, and pad rows are masked anyway.
+        block_span = (
+            self.forward_metadata.block_tables.shape[-1] * self.page_size
+        )
+        topk_indices = topk_indices.clamp_max(block_span - 1)
         attn_out, _, _ = torch_npu.npu_sparse_flash_attention(
             query=q_nope,
             key=k_nope,
@@ -2222,7 +2230,33 @@ class AscendAttnBackend(AttentionBackend):
             elif self.forward_metadata.actual_seq_lengths_q is not None:
                 actual_seq_qlen = self.forward_metadata.actual_seq_lengths_q
             else:
-                actual_seq_qlen = torch.cumsum(forward_batch.extend_seq_lens, dim=0)
+                attn_tp_size = get_parallel().attn_tp_size
+                # K3's attention-TP row layout keeps bucket/attn_tp rows per
+                # rank under BCG replay, while extend_seq_lens counts the
+                # full batch. TND must describe the local rows: intersect
+                # every request's global row range with this rank's shard,
+                # or the kernel walks q past the shard and faults MTE.
+                # Eager keeps every row, so the plain cumsum matches there.
+                num_input_rows = (
+                    forward_batch.input_ids.shape[0]
+                    if forward_batch.input_ids is not None
+                    else 0
+                )
+                if (
+                    attn_tp_size > 1
+                    and q.shape[0] * attn_tp_size == num_input_rows
+                ):
+                    shard = q.shape[0]
+                    lo0 = get_parallel().attn_tp_rank * shard
+                    ends = torch.cumsum(forward_batch.extend_seq_lens, dim=0)
+                    starts = ends - forward_batch.extend_seq_lens
+                    lo = starts.clamp(lo0, lo0 + shard)
+                    hi = ends.clamp(lo0, lo0 + shard)
+                    actual_seq_qlen = (hi - lo).cumsum(dim=0).to(torch.int32)
+                else:
+                    actual_seq_qlen = torch.cumsum(
+                        forward_batch.extend_seq_lens, dim=0
+                    )
         else:
             if self.forward_metadata.actual_seq_lengths_q is None:
                 if (
