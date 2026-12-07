@@ -143,6 +143,25 @@ class _AllToAllVState:
 
 
 @dataclass
+class _PendingSplits:
+    """In-flight host copies of the alltoallv split lists.
+
+    Created by ``_alltoall_counts`` right after the device-side counts are
+    computed; ``synchronize`` must be called before the lists are consumed,
+    ideally after split-independent device work has been enqueued so the D2H
+    overlaps with it."""
+
+    input_host: torch.Tensor
+    output_host: torch.Tensor
+    event: Any
+    recv_counts: torch.Tensor
+
+    def synchronize(self) -> tuple[list[int], list[int]]:
+        self.event.synchronize()
+        return self.input_host.tolist(), self.output_host.tolist()
+
+
+@dataclass
 class _MegaMoEState:
     group: Any
     topk_ids: torch.Tensor
@@ -186,6 +205,12 @@ class AscendOpsDispatcher(BaseDispatcher):
         # micro-batch's compute kernels queue on the compute stream.
         self._tbo_dispatch_stash: dict[Optional[int], Any] = {}
         self._tbo_combine_stash: dict[Optional[int], Any] = {}
+        # Per-TBO-subbatch pinned host buffers + events for async split
+        # prefetch. Two sub-batches must not share buffers (their copies can
+        # be in flight concurrently across interleaved dispatch_a calls);
+        # consecutive layers reuse the same buffer safely because the previous
+        # layer's event was synchronized before its host read completed.
+        self._splits_host_cache: dict[Optional[int], tuple] = {}
         # Resolved once per layer: the symmetric EP buffer identity is the
         # process group and the model geometry is fixed at load time.
         self._mega_moe_symm_buffer: Any = None
@@ -257,7 +282,10 @@ class AscendOpsDispatcher(BaseDispatcher):
         self.quant_config = quant_config
 
     def dispatch(
-        self, hidden_states: torch.Tensor, topk_output: TopKOutput
+        self,
+        hidden_states: torch.Tensor,
+        topk_output: TopKOutput,
+        tbo_subbatch_index: Optional[int] = None,
     ) -> DispatchOutput:
         topk_weights, topk_ids, _ = topk_output
         # Capture forces is_extend_in_batch False; the scope term keeps a
@@ -278,7 +306,11 @@ class AscendOpsDispatcher(BaseDispatcher):
                     hidden_states, topk_weights, topk_ids, self.tp_group
                 )
             return self._dispatch_alltoallv(
-                hidden_states, topk_weights, topk_ids, self.tp_group
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                self.tp_group,
+                tbo_subbatch_index,
             )
 
         return self._dispatch_low_latency(hidden_states, topk_weights, topk_ids)
@@ -294,7 +326,7 @@ class AscendOpsDispatcher(BaseDispatcher):
         tbo_subbatch_index: Optional[int] = None,
     ) -> None:
         self._tbo_dispatch_stash[tbo_subbatch_index] = self.dispatch(
-            hidden_states, topk_output
+            hidden_states, topk_output, tbo_subbatch_index=tbo_subbatch_index
         )
 
     def dispatch_b(
@@ -705,9 +737,31 @@ class AscendOpsDispatcher(BaseDispatcher):
 
     # Prefill: AllToAllV
 
+    def _get_splits_host_buffers(self, ep_size: int, tbo_subbatch_index: Optional[int]):
+        cache = self._splits_host_cache.get(tbo_subbatch_index)
+        if cache is None:
+            in_buf = torch.empty(ep_size, dtype=torch.int64, pin_memory=True)
+            out_buf = torch.empty(ep_size, dtype=torch.int64, pin_memory=True)
+            event = torch.npu.Event()
+            cache = (in_buf, out_buf, event)
+            self._splits_host_cache[tbo_subbatch_index] = cache
+        return cache
+
     def _alltoall_counts(
-        self, topk_ids: torch.Tensor, group
+        self, topk_ids: torch.Tensor, group, tbo_subbatch_index: Optional[int] = None
     ) -> tuple[list[int], list[int], torch.Tensor]:
+        """Compute expert routing counts and PREFETCH the splits to the host
+        asynchronously.
+
+        The HCCL all_to_all_single below needs host-side split lists, but the
+        blocking ``.cpu().tolist()`` previously used here forced a full stream
+        drain before ``npu_moe_init_routing`` could even be launched, leaving
+        the device idle for the whole wait and (under TBO) serializing the
+        executor on every MoE layer. Instead we copy the two per-rank sums
+        into pinned host memory with ``non_blocking=True``, record an event,
+        and let the caller synchronize only AFTER the split-independent device
+        work (init routing) has been enqueued - the D2H then completes under
+        the cover of that compute."""
         if self.num_experts is None or self.num_local_experts is None:
             raise ValueError("Ascend Ops alltoallv requires expert counts")
         ep_size = dist.get_world_size(group=group)
@@ -742,11 +796,15 @@ class AscendOpsDispatcher(BaseDispatcher):
         local_start = rank * local_experts
         local_end = local_start + local_experts
         recv_counts = gathered_counts[:, local_start:local_end]
-        input_splits = (
-            local_counts.view(ep_size, local_experts).sum(dim=1).cpu().tolist()
+        input_counts = local_counts.view(ep_size, local_experts).sum(dim=1)
+        output_counts = recv_counts.sum(dim=1)
+        in_buf, out_buf, event = self._get_splits_host_buffers(
+            ep_size, tbo_subbatch_index
         )
-        output_splits = recv_counts.sum(dim=1).cpu().tolist()
-        return input_splits, output_splits, recv_counts
+        in_buf.copy_(input_counts, non_blocking=True)
+        out_buf.copy_(output_counts, non_blocking=True)
+        event.record()
+        return _PendingSplits(in_buf, out_buf, event, recv_counts)
 
     def _alltoall_single(
         self,
@@ -767,12 +825,17 @@ class AscendOpsDispatcher(BaseDispatcher):
         )
         return output
 
-    def _dispatch_alltoallv(self, hidden_states, topk_weights, topk_ids, group):
+    def _dispatch_alltoallv(
+        self,
+        hidden_states,
+        topk_weights,
+        topk_ids,
+        group,
+        tbo_subbatch_index: Optional[int] = None,
+    ):
         """Send each token to its expert-owning rank."""
         topk_ids = topk_ids.to(torch.int32)
-        input_splits, output_splits, recv_counts = self._alltoall_counts(
-            topk_ids, group
-        )
+        pending = self._alltoall_counts(topk_ids, group, tbo_subbatch_index)
 
         quant_mode = self._quant_mode("routing", "low_latency")
         routed = npu_moe_init_routing(
@@ -782,6 +845,10 @@ class AscendOpsDispatcher(BaseDispatcher):
         scale_for_comm = routed.scale
         if quant_mode not in (-1, INT8_QUANT_MODE) and scale_for_comm is not None:
             scale_for_comm = scale_for_comm.view(torch.uint8)
+        # The host wait for the splits happens here, AFTER init routing was
+        # enqueued, so the D2H completes under the cover of that compute
+        # instead of draining the stream before it.
+        input_splits, output_splits = pending.synchronize()
         received_scale = (
             self._alltoall_single(scale_for_comm, output_splits, input_splits, group)
             if scale_for_comm is not None
@@ -809,7 +876,7 @@ class AscendOpsDispatcher(BaseDispatcher):
             group_list_type=1,
             exec_mode="alltoallv",
             quant_mode=quant_mode,
-            recv_counts=recv_counts,
+            recv_counts=pending.recv_counts,
             forward_state=state,
         )
 
