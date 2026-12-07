@@ -386,6 +386,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.is_dllm and self.dllm_config.requires_separate_context_encoding
         )
         self.attn_backend = attn_backend or model_runner.attn_backend
+        # TBO-captured decode/verify graphs require the attention backend to
+        # support per-child graph metadata (TboAttnBackend gates its children
+        # via tbo_supports_cuda_graph). Backends that disallow it (e.g.
+        # AscendAttnBackend: the NPU graph update mechanism rebinds full-batch
+        # kv-length lists onto ops recorded from a TBO child, producing
+        # batchSize mismatches at replay) must capture decode graphs NON-TBO.
+        self.tbo_cuda_graph = self.enable_two_batch_overlap and (
+            self.attn_backend._children_use_cuda_graph()
+            if hasattr(self.attn_backend, "_children_use_cuda_graph")
+            else True
+        )
         self.speculative_num_steps = (
             get_spec().speculative_num_steps
             if speculative_num_steps is None
@@ -1068,7 +1079,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
 
         is_tbo_supported = (
-            forward_batch.can_run_tbo if self.enable_two_batch_overlap else True
+            forward_batch.can_run_tbo if self.tbo_cuda_graph else True
         )
 
         is_ngram_supported = (
@@ -1522,7 +1533,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         with forward_context(
             ForwardContext(attn_backend=attn_backend), forward_batch=forward_batch
         ):
-            self.tbo_plugin.capture_one_batch_size(forward_batch, num_tokens=num_tokens)
+            if self.tbo_cuda_graph:
+                self.tbo_plugin.capture_one_batch_size(
+                    forward_batch, num_tokens=num_tokens
+                )
 
             if forward_batch.lora_ids is not None:
                 self.model_runner.lora_manager.prepare_lora_batch(forward_batch)
@@ -1818,7 +1832,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # from the planner already padded to the tier, invalid slots zeroed.
         self._set_dp_real_num_tokens(raw_num_token)
         self._set_dp_real_rows(forward_batch)
-        if self.enable_two_batch_overlap:
+        if self.tbo_cuda_graph:
             self.tbo_plugin.replay_prepare(
                 forward_mode=self.capture_forward_mode,
                 bs=bs,

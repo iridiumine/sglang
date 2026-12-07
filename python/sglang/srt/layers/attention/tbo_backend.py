@@ -211,6 +211,14 @@ class TboAttnBackend(AttentionBackend):
     def forward_decode(self, *args, **kwargs):
         return self.primary.forward_decode(*args, **kwargs)
 
+    def update_verify_buffers_to_fill_after_draft(self, *args, **kwargs):
+        # Must forward explicitly: the base class defines this method (raising
+        # NotImplementedError), so normal lookup succeeds and __getattr__
+        # never delegates to the primary backend's real implementation.
+        return self.primary.update_verify_buffers_to_fill_after_draft(
+            *args, **kwargs
+        )
+
     def get_indexer_metadata(self, layer_id: int, forward_batch: ForwardBatch):
         return self.primary.get_indexer_metadata(layer_id, forward_batch)
 

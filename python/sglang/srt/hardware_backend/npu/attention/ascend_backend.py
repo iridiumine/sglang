@@ -363,6 +363,13 @@ def _cp_allgather_and_save_kv_npu(
 
 
 class AscendAttnBackend(AttentionBackend):
+    # TBO runs in eager prefill only. Graph-captured modes (decode /
+    # target-verify) must be captured NON-TBO on the primary backend: NPU
+    # graph replay rebinds the FULL-batch kv-length list on recorded FIA ops,
+    # which mismatches ops recorded from a TBO child (split batch) with
+    # "actual_seq_lengths_kv(N) != batchSize(N/2)" 561103 errors.
+    tbo_supports_cuda_graph = False
+
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__()
         self.forward_metadata = None

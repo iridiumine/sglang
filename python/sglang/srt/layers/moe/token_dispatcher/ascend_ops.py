@@ -179,6 +179,13 @@ class AscendOpsDispatcher(BaseDispatcher):
         self.quant_config: Optional[dict] = None
         self._ep_comm_name: Optional[str] = None
         self._pad_buffers: dict[tuple, tuple] = {}
+        # TBO two-phase (a/b) protocol: the ascend_ops dispatch/combine paths are
+        # fully synchronous, so phase "a" runs the whole op and stashes the
+        # result, phase "b" hands it back. Overlap still emerges on device
+        # because HCCL comm kernels run on the comm stream while the other
+        # micro-batch's compute kernels queue on the compute stream.
+        self._tbo_dispatch_stash: dict[Optional[int], Any] = {}
+        self._tbo_combine_stash: dict[Optional[int], Any] = {}
         # Resolved once per layer: the symmetric EP buffer identity is the
         # process group and the model geometry is fixed at load time.
         self._mega_moe_symm_buffer: Any = None
@@ -275,6 +282,37 @@ class AscendOpsDispatcher(BaseDispatcher):
             )
 
         return self._dispatch_low_latency(hidden_states, topk_weights, topk_ids)
+
+    # TBO two-phase protocol (dispatch_a/b, combine_a/b).
+    # The ascend_ops paths are synchronous: phase "a" executes the op and
+    # stashes the result, phase "b" returns the stashed result.
+
+    def dispatch_a(
+        self,
+        hidden_states: torch.Tensor,
+        topk_output: TopKOutput,
+        tbo_subbatch_index: Optional[int] = None,
+    ) -> None:
+        self._tbo_dispatch_stash[tbo_subbatch_index] = self.dispatch(
+            hidden_states, topk_output
+        )
+
+    def dispatch_b(
+        self, tbo_subbatch_index: Optional[int] = None
+    ) -> DispatchOutput:
+        return self._tbo_dispatch_stash.pop(tbo_subbatch_index)
+
+    def combine_a(
+        self,
+        combine_input: CombineInput,
+        tbo_subbatch_index: Optional[int] = None,
+    ) -> None:
+        self._tbo_combine_stash[tbo_subbatch_index] = self.combine(combine_input)
+
+    def combine_b(
+        self, tbo_subbatch_index: Optional[int] = None
+    ) -> torch.Tensor:
+        return self._tbo_combine_stash.pop(tbo_subbatch_index)
 
     def combine(self, combine_input: CombineInput) -> torch.Tensor:
         if combine_input.format != CombineInputFormat.ASCEND_OPS:
