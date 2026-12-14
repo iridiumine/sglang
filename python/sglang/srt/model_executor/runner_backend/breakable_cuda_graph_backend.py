@@ -154,6 +154,13 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             if post_warmup_hook is not None:
                 post_warmup_hook()
 
+        # Release the eager warmup's cached blocks before capture. Capture
+        # allocates from the private graph pool and cannot reuse them, so
+        # holding the cache (e.g. MegaMoE's multi-GB workspace) only shrinks
+        # the device headroom the pool can grow into.
+        self._device_module.synchronize()
+        self._device_module.empty_cache()
+
         graph = BreakableCUDAGraph(
             self.deduped_cuda_graph, hicache_graph_events=self._hicache_graph_events
         )

@@ -1416,6 +1416,17 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             metadata = self._plan_dcp_metadata(forward_batch)
             forward_batch.attn_dcp_metadata = metadata
             static_forward_batch.attn_dcp_metadata = metadata
+        if not self._is_full_backend and static_forward_batch is not forward_batch:
+            # BCG eager breaks rebuild host-side plans (e.g. the DSA
+            # token-shard) from the static batch's CPU request metadata;
+            # refresh it with the live batch so a replay's request mix
+            # reaches those plans instead of the capture-time composition.
+            static_forward_batch.extend_seq_lens_cpu = (
+                forward_batch.extend_seq_lens_cpu
+            )
+            static_forward_batch.extend_prefix_lens_cpu = (
+                forward_batch.extend_prefix_lens_cpu
+            )
         attn_backend = self.model_runner.attn_backend
         build_snapshot = False
         if self._is_full_backend:

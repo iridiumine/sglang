@@ -62,13 +62,37 @@ def get_dsa_token_shard_plan(
 
     Extend only: decode is already fast under graph capture. Every refusal is
     logged once, because a silent refusal looks the same as the feature running.
+
+    The cache is keyed on the CPU request composition the plan is derived from:
+    a breakable-graph replay reruns the eager breaks against the static batch
+    with refreshed serving metadata, so a different request mix must rebuild
+    the plan (and its derived tensors) instead of replaying capture-time ones.
     """
+    sig = _dsa_token_shard_plan_sig(forward_batch)
     cached = getattr(forward_batch, "npu_dsa_token_shard_plan", _MISSING)
-    if cached is not _MISSING:
+    if cached is not _MISSING and getattr(
+        forward_batch, "npu_dsa_token_shard_plan_sig", None
+    ) == sig:
         return cached
     plan = _build_dsa_token_shard_plan(forward_batch)
     forward_batch.npu_dsa_token_shard_plan = plan
+    forward_batch.npu_dsa_token_shard_plan_sig = sig
+    # Tensors derived from the previous plan must follow the rebuild.
+    forward_batch.npu_dsa_token_shard_cu_query_lens = None
+    forward_batch.npu_dsa_token_shard_key_lens = None
     return plan
+
+
+def _dsa_token_shard_plan_sig(forward_batch: "ForwardBatch"):
+    """Hashable fingerprint of the CPU request composition behind the plan."""
+    extend_lens = forward_batch.extend_seq_lens_cpu
+    prefix_lens = forward_batch.extend_prefix_lens_cpu
+    input_ids = forward_batch.input_ids
+    return (
+        input_ids.shape[0] if input_ids is not None else -1,
+        None if extend_lens is None else tuple(int(n) for n in extend_lens),
+        None if prefix_lens is None else tuple(int(n) for n in prefix_lens),
+    )
 
 
 def _build_dsa_token_shard_plan(forward_batch) -> Optional[DsaTokenShardPlan]:

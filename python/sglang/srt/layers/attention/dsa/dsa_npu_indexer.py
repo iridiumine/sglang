@@ -223,6 +223,19 @@ def _get_indexer_query_shard(
             "is scattered across the TP group"
         )
         return None
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+        is_in_breakable_cuda_graph,
+    )
+
+    if is_in_breakable_cuda_graph():
+        # The shard's TND/key-len tensors are built from the capture batch's
+        # request composition and captured into the graph by reference; a
+        # replay's request mix differs, and the stale key lenses then read
+        # past the live block tables (LightningIndexer MTE invalid GM). The
+        # no-shard path derives its TND in-graph from the runner-refreshed
+        # static buffers, which replays safely, so keep the shard for eager
+        # prefill only.
+        return None
     if not hasattr(forward_batch, "npu_indexer_query_shard"):
         forward_batch.npu_indexer_query_shard = _build_indexer_query_shard(
             forward_batch
