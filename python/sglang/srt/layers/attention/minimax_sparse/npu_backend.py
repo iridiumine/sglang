@@ -46,9 +46,17 @@ def _kv_cache_to_bnsd(
 ) -> Tuple[torch.Tensor, torch.Tensor, int, int, int]:
     """Reshape NHD slot-major KV caches to BNSD [pages, page_size, heads, dim].
 
-    Already-paged 4D inputs pass through unchanged.
+    Already-paged 4D inputs pass through unchanged. ASCEND_USE_FIA=1 makes the
+    NPU MHA pools view their buffers slot-major as [num_slots, 1, H, D]
+    (memory_pool_npu.py NPUMHATokenToKVPool/NPUMHATokenToKOnlyPool); recognize
+    that shape and view it back to paged — the underlying storage is identical.
     """
     if k_cache.dim() == 4:
+        if k_cache.shape[1] == 1 and page_size > 1:
+            num_slots = k_cache.shape[0]
+            shape = (num_slots // page_size, page_size, *k_cache.shape[2:])
+            k_cache = k_cache.view(shape)
+            v_cache = v_cache.view(shape)
         num_pages, _, num_kv_heads, head_dim = k_cache.shape
         return k_cache, v_cache, num_pages, num_kv_heads, head_dim
     num_pages = k_cache.shape[0] // page_size
@@ -70,7 +78,19 @@ def _idx_cache_to_bnsd(
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], int, int]:
     """Reshape NHD slot-major index caches to BNSD; already-paged 4D passes through."""
     if idx_k_cache.dim() == 4:
-        return idx_k_cache, idx_v_cache, idx_k_cache.shape[2], idx_k_cache.shape[3]
+        if idx_k_cache.shape[1] == 1 and page_size > 1:
+            # ASCEND_USE_FIA=1 slot-major layout; same storage, see _kv_cache_to_bnsd.
+            shape = (
+                idx_k_cache.shape[0] // page_size,
+                page_size,
+                *idx_k_cache.shape[2:],
+            )
+            idx_k_cache = idx_k_cache.view(shape)
+            if idx_v_cache is not None:
+                idx_v_cache = idx_v_cache.view(shape)
+        idx_kv_heads = idx_k_cache.shape[2]
+        idx_dim = idx_k_cache.shape[3]
+        return idx_k_cache, idx_v_cache, idx_kv_heads, idx_dim
     num_pages = idx_k_cache.shape[0] // page_size
     idx_kv_heads = idx_k_cache.shape[1]
     idx_dim = idx_k_cache.shape[2]
@@ -192,6 +212,16 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         else:
             self._max_seqlen_k = int(forward_batch.seq_lens_cpu.max().item())
 
+        # ---- REPLAY-FRESH decode seq_lens (bound in init_forward_metadata_in_graph;
+        # the runner's int64 buffer means that binding is a copy, so refresh it here
+        # before the captured sparse kernels read it at replay) ----
+        if forward_batch.forward_mode.is_decode_or_idle():
+            _cached_lens = self._decode_seq_lens_i32_cg.get(
+                forward_batch.seq_lens.shape[0]
+            )
+            if _cached_lens is not None:
+                _cached_lens.copy_(forward_batch.seq_lens)
+
         # ---- REPLAY-FRESH native verify block_table ----
         if (
             forward_batch.forward_mode.is_target_verify()
@@ -269,9 +299,20 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
                     )
                 )
         elif fm.is_decode_or_idle():
-            self._decode_seq_lens_i32_cg[forward_batch.seq_lens.shape[0]] = (
-                forward_batch.seq_lens.to(torch.int32)
-            )
+            # Bind ONE stable int32 buffer per batch size. The runner's seq_lens
+            # buffer is int64, so re-deriving `.to(torch.int32)` per call would
+            # hand the captured kernels a fresh one-off copy whose values go
+            # stale at replay (and would evict the graph-bound tensor from the
+            # cache on every eager call). init_forward_metadata_out_graph
+            # refreshes this buffer on every eager/replay entry instead.
+            _bs = forward_batch.seq_lens.shape[0]
+            _buf = self._decode_seq_lens_i32_cg.get(_bs)
+            if _buf is None:
+                self._decode_seq_lens_i32_cg[_bs] = forward_batch.seq_lens.to(
+                    torch.int32
+                )
+            else:
+                _buf.copy_(forward_batch.seq_lens)
 
     def _merge_sparse_blocks(
         self,

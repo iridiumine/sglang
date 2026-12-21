@@ -23,6 +23,10 @@ from sglang.srt.hardware_backend.npu.quantization.linear_utils import (
     get_linear_bias_fp32,
     prepare_w8a8_int8_linear_weights,
 )
+from sglang.srt.layers.parameter import (
+    BlockQuantScaleParameter,
+    ModelWeightParameter,
+)
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
@@ -62,6 +66,28 @@ def _prepare_dual_level_weight_l0_scale(
         weight_l0_scale.reshape(weight_l0_scale.shape[0], -1)
         .transpose(0, 1)
         .contiguous()
+    )
+
+
+def _mxfp8_loads_fp8_checkpoint(quant_config) -> bool:
+    """Whether a config-driven NPU MXFP8 checkpoint ships quantized weights.
+
+    quant_method "mxfp8" makes Fp8Config set is_checkpoint_fp8_serialized=True
+    even for online bf16 checkpoints ("fp8" is a substring of "mxfp8"), so the
+    discriminator is the checkpoint tensor manifest the loader attaches: an
+    fp8-serialized checkpoint carries per-32-block scale tensors. Without a
+    manifest (dummy load, non-local path) fall back to online bf16 weights.
+    """
+    if quant_config is None or not getattr(quant_config, "use_mxfp8", False):
+        return False
+    if not getattr(quant_config, "is_checkpoint_fp8_serialized", False):
+        return False
+    names = getattr(quant_config, "checkpoint_tensor_names", None)
+    if not names:
+        return False
+    return any(
+        name.endswith(".weight_scale_inv") or name.endswith(".weight_scale")
+        for name in names
     )
 
 
@@ -227,6 +253,45 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
+        if _mxfp8_loads_fp8_checkpoint(self.quant_config):
+            # fp8-serialized MXFP8 checkpoint (e.g. MiniMax-M3-MXFP8): weight
+            # [out, in] float8_e4m3fn plus one UE8M0 uint8 exponent per 32
+            # input elements. Mirrors Fp8LinearMethod's block-quant
+            # registration with weight_block_size [1, 32].
+            output_size_per_partition = sum(output_partition_sizes)
+            weight_loader = extra_weight_attrs.get("weight_loader")
+            layer.logical_widths = output_partition_sizes
+            layer.input_size_per_partition = input_size_per_partition
+            layer.output_size_per_partition = output_size_per_partition
+            layer.orig_dtype = params_dtype
+
+            weight = ModelWeightParameter(
+                data=torch.empty(
+                    output_size_per_partition,
+                    input_size_per_partition,
+                    dtype=torch.float8_e4m3fn,
+                ),
+                input_dim=1,
+                output_dim=0,
+                weight_loader=weight_loader,
+            )
+            layer.register_parameter("weight", weight)
+
+            scale = BlockQuantScaleParameter(
+                data=torch.zeros(
+                    output_size_per_partition,
+                    (input_size_per_partition + MXFP8_BLOCK_SIZE - 1)
+                    // MXFP8_BLOCK_SIZE,
+                    dtype=torch.uint8,
+                ),
+                input_dim=1,
+                output_dim=0,
+                weight_loader=weight_loader,
+            )
+            scale.format_ue8m0 = True
+            layer.register_parameter("weight_scale_inv", scale)
+            return
+
         create_unquantized_linear_weight(
             layer,
             input_size_per_partition,
@@ -238,12 +303,20 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         weight = layer.weight.data
         if weight.dtype == torch.float8_e4m3fn:
-            # Offline (ModelSlim) path: weight is already MXFP8-quantised and
-            # layer.weight_scale holds one uint8 scale per 32 input elements.
+            # Offline path: weight is already MXFP8-quantised and the scale
+            # holds one uint8 scale per 32 input elements. Reached via the
+            # ModelSlim scheme delegation (weight_scale) or the config-driven
+            # fp8-serialized checkpoint (weight_scale_inv). Only re-layout to
+            # [in, out] / [in//64, out, 2] strided views below.
+            scale_param = (
+                layer.weight_scale_inv
+                if hasattr(layer, "weight_scale_inv")
+                else layer.weight_scale
+            )
             # Pair the scales for the NPU kernel, padding an odd final count
             # (e.g. K=4304 -> 135 scales -> 136 -> 68 pairs).
-            n_dim, k_dim = layer.weight_scale.data.shape
-            scale_data = layer.weight_scale.data
+            n_dim, k_dim = scale_param.data.shape
+            scale_data = scale_param.data
             if k_dim % 2 != 0:
                 scale_data = F.pad(scale_data, (0, 1), mode="constant", value=0)
                 k_dim += 1
@@ -253,9 +326,10 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
                 scale.transpose(0, 1), requires_grad=False
             )
             # weight_scale is now folded into weight_scale_inv (which keeps the
-            # underlying storage alive via its view); drop the stale parameter so
-            # it doesn't linger in named_parameters() / state_dict().
-            del layer.weight_scale
+            # underlying storage alive via its view); drop the stale parameter
+            # so it doesn't linger in named_parameters() / state_dict().
+            if hasattr(layer, "weight_scale"):
+                del layer.weight_scale
         else:
             # Online path: quantise FP16/BF16 weights to MXFP8 at load time.
             if weight.dtype not in (torch.float16, torch.bfloat16):

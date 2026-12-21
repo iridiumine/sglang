@@ -328,6 +328,15 @@ class Fp8Config(QuantizationConfig):
             elif weight_block_size != [1, 32]:
                 raise ValueError("MXFP8 requires weight_block_size=[1, 32].")
         self.weight_block_size = weight_block_size
+        # Safetensors tensor-name manifest attached by the loader for
+        # config-driven checkpoints (see set_checkpoint_tensor_names). NPU
+        # MXFP8 consults it to tell an fp8-serialized checkpoint (scale
+        # tensors on disk) from an online bf16 one, since quant_method
+        # "mxfp8" implies is_checkpoint_fp8_serialized=True either way.
+        self.checkpoint_tensor_names: Optional[set] = None
+
+    def set_checkpoint_tensor_names(self, names: set) -> None:
+        self.checkpoint_tensor_names = names
 
     def get_name(self) -> str:
         return "mxfp8" if self.use_mxfp8 else "fp8"

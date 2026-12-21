@@ -1359,11 +1359,19 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
 
         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight").data
         if weight.dtype == torch.float8_e4m3fn:
-            # Offline (ModelSlim) path: the checkpoint already holds e4m3 weights
-            # and {prefix}_weight_scale holds uint8 block scales [E, N, K//32].
-            # Only re-layout: split the flat scale axis into pairs to match what
-            # npu_dynamic_mx_quant produces online.
-            scale: torch.Tensor = getattr(layer, f"{weight_prefix}_weight_scale").data
+            # Offline path: the checkpoint already holds e4m3 weights and the
+            # scale holds uint8 block scales [E, N, K//32]. The config-driven
+            # fp8-serialized checkpoint (e.g. MiniMax-M3-MXFP8) names the
+            # parameter weight_scale_inv; the ModelSlim scheme delegation
+            # names it weight_scale. Only re-layout: split the flat scale
+            # axis into pairs to match what npu_dynamic_mx_quant produces
+            # online.
+            scale_name = (
+                f"{weight_prefix}_weight_scale_inv"
+                if hasattr(layer, f"{weight_prefix}_weight_scale_inv")
+                else f"{weight_prefix}_weight_scale"
+            )
+            scale: torch.Tensor = getattr(layer, scale_name).data
             scale = scale.reshape(scale.shape[0], -1, scale.shape[-1] // 2, 2)
         else:
             weight, scale = self._quantize_weight_online(weight, weight_prefix)

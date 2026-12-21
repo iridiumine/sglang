@@ -333,6 +333,62 @@ class NPUSwigluMxfp8Quant(BaseActivation):
         return out, scale
 
 
+class NPUSwigluOAIMxfp8Quant(BaseActivation):
+    """MiniMax-M3 swigluoai activation with MXFP8 requantization for GMM2.
+
+    swigluoai (sgl_kernel_npu ``swiglu_oai_quant``): clamps gate to
+    ``(-inf, limit]`` and up to ``[-limit, limit]``, then
+    ``out = gate * sigmoid(gate * alpha) * (up + 1)``. The kernel's
+    ``need_quant=True`` path quantizes to int8 per-row — unusable for the
+    MXFP8 w2 gmm — so run the activation unquantized and requantize with
+    dynamic MXFP8 (e4m3 payload + paired e8m0 scales).
+
+    Layout handling mirrors the dispatch buffer: 2D packed rows (normal
+    alltoallv) go through the grouped kernel with the expert group list; 3D
+    expert-major capacity buffers (low-latency decode) fall back to the
+    dense elementwise path — padding rows carry garbage that the combine's
+    valid-row mask drops, same as the elementwise NPUSwigluWithLimit decode
+    path.
+    """
+
+    def __init__(self, alpha: float, limit: float):
+        from sgl_kernel_npu.operators.activation import swiglu_oai_quant
+        from sgl_kernel_npu.operators import quant as npu_quant_ops
+
+        self._kernel = swiglu_oai_quant
+        self._quant = npu_quant_ops
+        self._alpha = float(alpha)
+        self._limit = float(limit)
+
+    def _apply_activation(
+        self,
+        hidden_states: torch.Tensor,
+        group_list: Optional[torch.Tensor] = None,
+        group_list_type: Optional[int] = None,
+    ):
+        is_3d_capacity = hidden_states.ndim == 3
+        out, _ = self._kernel(
+            hidden_states,
+            self._alpha,
+            self._limit,
+            need_quant=False,
+            group_list=None if is_3d_capacity else group_list,
+            group_list_type=None if is_3d_capacity else group_list_type,
+        )
+        rows_2d = out.reshape(-1, out.shape[-1])
+        qx, scale = self._quant.dynamic_mx_quant(
+            rows_2d, dst_type=torch.float8_e4m3fn
+        )
+        # Newer torch_npu builds return the scale already pair-split
+        # [rows, K//64, 2]; older ones return flat [rows, K//32]. Normalize to
+        # the paired [rows, K//64, 2] layout the w2 gmm consumes.
+        if scale.dim() == 2:
+            scale = scale.reshape(scale.shape[0], scale.shape[1] // 2, 2)
+        if is_3d_capacity:
+            qx = qx.reshape(out.shape)
+        return qx, scale
+
+
 # =============================================================================
 # Generic TP all‑gather wrapper – used by the runner when needed
 # =============================================================================

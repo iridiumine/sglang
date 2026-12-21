@@ -14,6 +14,9 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+    _mxfp8_loads_fp8_checkpoint,
+)
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUMXFP8MoEMethod,
     NPUW4A4MXFP4MoEMethod,
@@ -25,8 +28,10 @@ from sglang.srt.hardware_backend.npu.quantization.moe_utils import (
 from sglang.srt.hardware_backend.npu.quantization.online_weight_loader import (
     NPUOnlineMoEWeightLoader,
 )
+from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
 from sglang.srt.layers.moe.utils import get_moe_runner_backend
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+from sglang.srt.layers.utils.common import set_weight_attrs
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
@@ -46,6 +51,100 @@ class NPUMXFP8OnlineMoEMethod(UnquantizedFusedMoEMethod):
     def __init__(self, quant_config: Optional["QuantizationConfig"] = None):
         super().__init__()
         self.quant_config = quant_config
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        with_bias: bool = False,
+        **extra_weight_attrs,
+    ):
+        if not _mxfp8_loads_fp8_checkpoint(self.quant_config):
+            super().create_weights(
+                layer,
+                num_experts,
+                hidden_size,
+                intermediate_size_per_partition,
+                params_dtype,
+                with_bias=with_bias,
+                **extra_weight_attrs,
+            )
+            return
+
+        # fp8-serialized MXFP8 checkpoint (e.g. MiniMax-M3-MXFP8): expert
+        # weights are float8_e4m3fn with one UE8M0 uint8 exponent per 32
+        # input elements, loaded straight from disk.
+        self.with_bias = with_bias
+        w13_up_dim = (
+            2 * intermediate_size_per_partition
+            if layer.moe_runner_config.is_gated
+            else intermediate_size_per_partition
+        )
+        mxfp8_block = 32
+        weight_attrs = dict(extra_weight_attrs)
+        scale_attrs = {
+            **extra_weight_attrs,
+            "quant_method": FusedMoeWeightScaleSupported.BLOCK.value,
+        }
+
+        w13_weight = torch.nn.Parameter(
+            torch.empty(
+                num_experts,
+                w13_up_dim,
+                hidden_size,
+                dtype=torch.float8_e4m3fn,
+            ),
+            requires_grad=False,
+        )
+        layer.register_parameter("w13_weight", w13_weight)
+        set_weight_attrs(w13_weight, weight_attrs)
+        w13_weight_scale = torch.nn.Parameter(
+            torch.zeros(
+                num_experts,
+                w13_up_dim,
+                (hidden_size + mxfp8_block - 1) // mxfp8_block,
+                dtype=torch.uint8,
+            ),
+            requires_grad=False,
+        )
+        w13_weight_scale.format_ue8m0 = True
+        layer.register_parameter("w13_weight_scale_inv", w13_weight_scale)
+        set_weight_attrs(w13_weight_scale, scale_attrs)
+
+        w2_weight = torch.nn.Parameter(
+            torch.empty(
+                num_experts,
+                hidden_size,
+                intermediate_size_per_partition,
+                dtype=torch.float8_e4m3fn,
+            ),
+            requires_grad=False,
+        )
+        layer.register_parameter("w2_weight", w2_weight)
+        set_weight_attrs(w2_weight, weight_attrs)
+        w2_weight_scale = torch.nn.Parameter(
+            torch.zeros(
+                num_experts,
+                hidden_size,
+                (intermediate_size_per_partition + mxfp8_block - 1) // mxfp8_block,
+                dtype=torch.uint8,
+            ),
+            requires_grad=False,
+        )
+        w2_weight_scale.format_ue8m0 = True
+        layer.register_parameter("w2_weight_scale_inv", w2_weight_scale)
+        set_weight_attrs(w2_weight_scale, scale_attrs)
+
+        if with_bias:
+            # This checkpoint format carries no expert biases; assert instead
+            # of silently dropping them.
+            raise ValueError(
+                "fp8-serialized MXFP8 MoE checkpoints with expert biases are "
+                "not supported."
+            )
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: "MoeRunnerConfig"

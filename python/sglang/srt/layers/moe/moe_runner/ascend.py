@@ -19,6 +19,7 @@ from sglang.srt.hardware_backend.npu.moe.activation import (
     NPUSwigluDeepEPKernel,
     NPUSwigluMxfp8Quant,
     NPUSwigluOAI,
+    NPUSwigluOAIMxfp8Quant,
     NPUSwigluQuant,
     NPUSwigluStepAndMul,
     NPUSwigluWithLimit,
@@ -49,17 +50,19 @@ from sglang.srt.runtime_context import get_parallel, process_model_config
 def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
     """Whether gmm1 runs matmul+swiglu+requant fused (no separate activation)."""
     # The fused gmm1 kernel (npu_grouped_matmul_swiglu_quant_v2) applies plain
-    # SiLU with no clamp. Models whose activation is SiLU-with-clamp
-    # (swiglu_limit, e.g. DSV4) must keep the unfused path so the clamp is
-    # applied (NPUSwigluMxfp8Quant / NPUSwigluStepAndMul below).
+    # SiLU with no clamp and no alpha. Models whose activation deviates from
+    # plain gated SiLU must keep the unfused path: SiLU-with-clamp (swiglu_limit,
+    # e.g. DSV4) and swigluoai (gemm1_alpha/gemm1_clamp_limit, e.g. MiniMax-M3:
+    # gate*sigmoid(gate*alpha)*(up+1) with clamping).
     has_clamp = config.swiglu_limit is not None and config.swiglu_limit > 0
+    has_oai = config.gemm1_alpha is not None or config.gemm1_clamp_limit is not None
 
     if not isinstance(
         kernel, (NPUMXFP8MoEMethod, NPUW4A8MXFP4MoEMethod, NPUW4A4MXFP4MoEMethod)
     ):
         return False
-    if has_clamp:
-        if isinstance(kernel, NPUW4A4MXFP4MoEMethod):
+    if has_clamp or has_oai:
+        if has_clamp and isinstance(kernel, NPUW4A4MXFP4MoEMethod):
             raise NotImplementedError(
                 "NPUW4A4MXFP4MoEMethod does not support swiglu_limit."
             )
@@ -245,6 +248,18 @@ class AscendRunnerCore(MoeRunnerCore):
         ):
             self.activation = NPUSwigluMxfp8Quant(config.swiglu_limit)
         elif (
+            isinstance(kernel, NPUMXFP8MoEMethod)
+            and config.gemm1_alpha is not None
+            and config.gemm1_clamp_limit is not None
+        ):
+            # MiniMax-M3 swigluoai: gate*sigmoid(gate*alpha)*(up+1) with
+            # clamping. swiglu_oai_quant's need_quant=True emits int8 per-row
+            # scales (not MX), so requantize the bf16 output to MXFP8 here
+            # for the w2 gmm.
+            self.activation = NPUSwigluOAIMxfp8Quant(
+                alpha=config.gemm1_alpha, limit=config.gemm1_clamp_limit
+            )
+        elif (
             isinstance(kernel, (_NPUBlockFp8MoEKernel, NPUUnquantMoEMethod))
             and config.swiglu_limit is not None
             and config.swiglu_limit > 0
@@ -341,6 +356,14 @@ class AscendRunnerCore(MoeRunnerCore):
                 run_mega_moe(x, self.config, runner_input.mega_moe)
             )
         original_dtype = torch.float16 if x.dtype == torch.float16 else torch.bfloat16
+        if x.shape[0] == 0:
+            # Alltoallv dispatch can leave this rank with zero tokens (e.g.
+            # tiny extend batches under large EP). Skip the kernels but still
+            # contribute an empty row block to combine, like the fused-int8
+            # branch below does.
+            return AscendRunnerOutput(
+                hidden_states=x.new_empty(x.shape, dtype=original_dtype)
+            )
         expert_tokens = runner_input.expert_tokens
         group_list_type = runner_input.group_list_type
 
@@ -392,6 +415,7 @@ class AscendRunnerCore(MoeRunnerCore):
                     NPUSitu,
                     NPUSituMXFP8Quant,
                     NPUSwigluMxfp8Quant,
+                    NPUSwigluOAIMxfp8Quant,
                 ),
             ):
                 hidden_states, pertoken_scale = self.activation._apply_activation(
